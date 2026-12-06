@@ -3766,6 +3766,61 @@ mod tests {
     }
 
     #[test]
+    fn restart_and_replay_preserve_materialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let device = dir.path().join("device");
+        let ops = vec![
+            manual_op("device-a", 1, 700, "a1"),
+            manual_op("device-a", 2, 700, "a2"),
+            manual_op("device-b", 1, 700, "b1"),
+        ];
+        let before = {
+            let mut store = Store::open(&root, &device).unwrap();
+            for op in &ops {
+                store.apply_op(op).unwrap();
+            }
+            materialized_json(&store, "test/permutation", "entity-1")
+        };
+        let mut reopened = Store::open(&root, &device).unwrap();
+        assert_eq!(
+            materialized_json(&reopened, "test/permutation", "entity-1"),
+            before
+        );
+        for op in ops.iter().rev() {
+            reopened.apply_op(op).unwrap();
+        }
+        assert_eq!(
+            materialized_json(&reopened, "test/permutation", "entity-1"),
+            before
+        );
+    }
+
+    #[test]
+    fn concurrent_equal_hlc_appliers_converge_on_the_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let device = dir.path().join("device");
+        let put = manual_op("same-device", 1, 800, "live");
+        let mut delete = manual_op("same-device", 2, 800, "deleted");
+        delete.kind = "record.delete".into();
+        delete.body = serde_json::json!({"schema_id": "test/record", "schema_version": 1});
+        delete.op_id = op_id(&delete).unwrap();
+        std::thread::scope(|scope| {
+            for op in [&put, &delete] {
+                let root = root.clone();
+                let device = device.clone();
+                scope.spawn(move || {
+                    let mut store = Store::open(&root, &device).unwrap();
+                    store.apply_op(op).unwrap();
+                });
+            }
+        });
+        let store = Store::open(&root, &device).unwrap();
+        assert!(store.get("test/permutation", "entity-1").unwrap().deleted);
+    }
+
+    #[test]
     fn equal_hlc_and_origin_prefers_a_tombstone() {
         let dir = tempfile::tempdir().unwrap();
         let mut put = manual_op("same-device", 1, 500, "live");
