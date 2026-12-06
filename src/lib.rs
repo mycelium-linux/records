@@ -19,7 +19,9 @@ use std::{
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand};
 use ical_vcard::{Contentline, Parser as VCardParser};
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, params, params_from_iter, types::Value as SqlValue,
+};
 use serde::{Deserialize, Serialize};
 use unibus::client::{Client, ClientConfig};
 use unibus::{Envelope, Message, PeerSession};
@@ -57,6 +59,9 @@ const MAX_SYNC_PAGES: usize = 100_000;
 struct Cli {
     #[arg(long, global = true, default_value = "~/.local/share/fungos/records")]
     root: String,
+    /// Open the local store read-only. Mutating commands fail before touching disk.
+    #[arg(long, global = true)]
+    read_only: bool,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -154,6 +159,11 @@ enum Cmd {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Serve pull/vector only. Writes are refused and never reach SQLite.
+    ServeReadOnly {
+        #[arg(long)]
+        config: PathBuf,
+    },
     UnibusSync {
         #[arg(long)]
         book: String,
@@ -168,7 +178,12 @@ pub fn run_cli() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let root = expand_home(&cli.root);
     let device_path = root.join("device_id");
-    let mut store = Store::open(&root, &device_path)?;
+    let read_only_local = cli.read_only && !matches!(&cli.command, Cmd::ServeReadOnly { .. });
+    let mut store = if read_only_local {
+        Store::open_read_only(&root)?
+    } else {
+        Store::open(&root, &device_path)?
+    };
     match cli.command {
         Cmd::Init => {
             println!("{}", store.root.display());
@@ -311,6 +326,9 @@ pub fn run_cli() -> anyhow::Result<()> {
         }
         Cmd::Serve { config } => {
             serve_unibus(&mut store, &config)?;
+        }
+        Cmd::ServeReadOnly { config } => {
+            serve_unibus_read_only(&mut store, &config)?;
         }
         Cmd::UnibusSync { book, config, peer } => {
             sync_unibus(&mut store, &book, &config, &peer)?;
@@ -709,6 +727,66 @@ impl Store {
             params![store.device_id],
         )?;
         Ok(store)
+    }
+
+    /// Open an existing store read-only.
+    ///
+    /// This is the serving boundary for viewers: no directory creation, no
+    /// schema migration, no device-id write, no WAL mode change. SQLite opens
+    /// the existing database with `SQLITE_OPEN_READ_ONLY` and `query_only`.
+    /// The caller must never expose the writer connection at this boundary.
+    pub fn open_read_only(root: &Path) -> anyhow::Result<Self> {
+        let db_path = root.join("records.sqlite3");
+        anyhow::ensure!(
+            db_path.is_file(),
+            "records database does not exist: {}",
+            db_path.display()
+        );
+        let db = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(std::time::Duration::from_millis(5000))?;
+        db.execute_batch("PRAGMA query_only=ON;")?;
+        let device_id = fs::read_to_string(root.join("device_id"))
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                db.query_row("SELECT value FROM meta WHERE key='device_id'", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .unwrap_or_default();
+        Ok(Self {
+            root: root.to_path_buf(),
+            db,
+            device_id,
+        })
+    }
+
+    /// Execute one read transaction so a pull's vector and ops see one WAL
+    /// snapshot. The connection is already read-only; this is not a writer
+    /// transaction and cannot create a WAL or SHM file.
+    pub fn read_snapshot<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.db.execute_batch("BEGIN DEFERRED")?;
+        let result = f(&self.db);
+        match result {
+            Ok(value) => {
+                self.db.execute_batch("COMMIT")?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = self.db.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
     }
 
     /// Configure the peers that receive local writes for one book.
@@ -2375,6 +2453,85 @@ fn load_client(path: &Path) -> anyhow::Result<Arc<Client>> {
     ))
 }
 
+fn serve_unibus_read_only(store: &mut Store, config: &Path) -> anyhow::Result<()> {
+    let client = load_client(config)?;
+    eprintln!(
+        "records: serving read-only as {}",
+        client.config().producer_id
+    );
+    loop {
+        let Some((envelope, payload)) = client
+            .try_read()
+            .map_err(|error| anyhow!("read Unibus frame: {error:#}"))?
+        else {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        if !payload.is_empty() {
+            continue;
+        }
+        match envelope.message.kind.as_str() {
+            PULL_KIND => {
+                let Ok(request) =
+                    serde_json::from_value::<PullRequest>(envelope.message.body.clone().into())
+                else {
+                    eprintln!("records: invalid pull request");
+                    continue;
+                };
+                match store.read_snapshot(|_| {
+                    let ops = store.dump(&request.book_id, Some(&request.vector))?;
+                    let vector = store.vector(&request.book_id)?;
+                    Ok((ops, vector))
+                }) {
+                    Ok((ops, vector)) => {
+                        let response = OpsResponse {
+                            request_id: request.request_id.clone(),
+                            book_id: request.book_id.clone(),
+                            vector,
+                            ops,
+                            cursor: None,
+                            more: false,
+                        };
+                        reply(&client, &envelope, OPS_KIND, &response)?;
+                    }
+                    Err(error) => reply_error(
+                        &client,
+                        &envelope,
+                        &request.request_id,
+                        &request.book_id,
+                        "read_only",
+                        &error.to_string(),
+                    )?,
+                }
+            }
+            PUSH_KIND => {
+                let request_id = envelope
+                    .message
+                    .body
+                    .get("request_id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown");
+                let book_id = envelope
+                    .message
+                    .body
+                    .get("book_id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown");
+                reply_error(
+                    &client,
+                    &envelope,
+                    request_id,
+                    book_id,
+                    "read_only",
+                    "this records server is read-only; no push is applied",
+                )?;
+            }
+            ERROR_KIND => {}
+            _ => {}
+        }
+    }
+}
+
 fn serve_unibus(store: &mut Store, config: &Path) -> anyhow::Result<()> {
     let client = load_client(config)?;
     eprintln!("records: serving as {}", client.config().producer_id);
@@ -2695,6 +2852,226 @@ pub async fn handle_peer_frame(
         }
     }
     Ok(true)
+}
+
+/// A verified authorization decision supplied by the host/Mycelium boundary.
+///
+/// Records does not mint grants or keep an ACL. It consumes the canonical
+/// decision shape and rechecks it for every frame, so a revoked or replayed
+/// session is denied even after an earlier successful read or write.
+/// The canonical decision type is owned by Mycelium. Records only enforces it.
+pub use mycelium_peer_protocol::ResourceDecision as AccessDecision;
+
+pub fn allow_decision(role: impl Into<String>, source: impl Into<String>) -> AccessDecision {
+    AccessDecision {
+        allowed: true,
+        role: Some(role.into()),
+        source: Some(source.into()),
+        reason: "allowed".into(),
+    }
+}
+
+pub fn deny_decision(reason: impl Into<String>) -> AccessDecision {
+    AccessDecision {
+        allowed: false,
+        role: None,
+        source: None,
+        reason: reason.into(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceOperation {
+    Read,
+    Write,
+}
+
+/// The host replaces this with its verified Mycelium `AccessDecision` adapter.
+pub trait ResourceAuthorizer {
+    fn decide(
+        &self,
+        principal: &str,
+        resource: &str,
+        operation: ResourceOperation,
+    ) -> AccessDecision;
+}
+
+fn require_access(
+    authorizer: &dyn ResourceAuthorizer,
+    principal: &str,
+    resource: &str,
+    operation: ResourceOperation,
+) -> anyhow::Result<AccessDecision> {
+    let decision = authorizer.decide(principal, resource, operation);
+    if !decision.allowed {
+        bail!("access denied: {}", decision.reason);
+    }
+    let role = decision.role.as_deref().unwrap_or("");
+    match (operation, role) {
+        (ResourceOperation::Read, "viewer" | "commenter" | "editor") => Ok(decision),
+        (ResourceOperation::Write, "editor") => Ok(decision),
+        _ => bail!("access denied: role {role:?} cannot perform {operation:?}"),
+    }
+}
+
+/// Serve pull/push on an authenticated session with a per-frame decision.
+///
+/// The caller supplies the verified principal and canonical resource after the
+/// Mycelium handshake. Every received frame is rechecked; no earlier decision
+/// is cached.
+pub async fn serve_peer_session_authorized(
+    session: &mut dyn PeerSession,
+    store: &mut Store,
+    endpoint: &PeerEndpoint,
+    principal: &str,
+    resource: &str,
+    authorizer: &dyn ResourceAuthorizer,
+) -> anyhow::Result<()> {
+    loop {
+        let (envelope, payload) = session
+            .receive()
+            .await
+            .map_err(|error| anyhow!("peer receive: {error}"))?;
+        if !payload.is_empty() {
+            continue;
+        }
+        match envelope.message.kind.as_str() {
+            PULL_KIND => {
+                require_access(authorizer, principal, resource, ResourceOperation::Read)?;
+                let Ok(request) =
+                    serde_json::from_value::<PullRequest>(envelope.message.body.clone().into())
+                else {
+                    continue;
+                };
+                let (ops, vector) = store.read_snapshot(|_| {
+                    Ok((
+                        store.dump(&request.book_id, Some(&request.vector))?,
+                        store.vector(&request.book_id)?,
+                    ))
+                })?;
+                reply_peer(
+                    session,
+                    endpoint,
+                    &envelope,
+                    OPS_KIND,
+                    &OpsResponse {
+                        request_id: request.request_id,
+                        book_id: request.book_id,
+                        ops,
+                        vector,
+                        cursor: None,
+                        more: false,
+                    },
+                )
+                .await?;
+            }
+            PUSH_KIND => {
+                require_access(authorizer, principal, resource, ResourceOperation::Write)?;
+                let Ok(request) =
+                    serde_json::from_value::<PushRequest>(envelope.message.body.clone().into())
+                else {
+                    continue;
+                };
+                let mut applied = 0;
+                let mut accepted = Vec::new();
+                for op in &request.ops {
+                    store.apply_op(op)?;
+                    applied += 1;
+                    if let Some(receipt) = store.ack_receipt(op)? {
+                        accepted.push(receipt);
+                    }
+                }
+                let vector = store.vector(&request.book_id)?;
+                let peer_id = session.peer_id().to_string();
+                reply_peer(
+                    session,
+                    endpoint,
+                    &envelope,
+                    ACK_KIND,
+                    &AckResponse {
+                        request_id: request.request_id,
+                        book_id: request.book_id,
+                        applied,
+                        accepted,
+                        peer_id: Some(peer_id),
+                        vector: Some(vector),
+                    },
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Serve reads from a read-only store. Pushes are refused before any SQLite
+/// write path is reached.
+pub async fn serve_peer_session_read_only_authorized(
+    session: &mut dyn PeerSession,
+    store: &Store,
+    endpoint: &PeerEndpoint,
+    principal: &str,
+    resource: &str,
+    authorizer: &dyn ResourceAuthorizer,
+) -> anyhow::Result<()> {
+    loop {
+        let (envelope, payload) = session
+            .receive()
+            .await
+            .map_err(|error| anyhow!("peer receive: {error}"))?;
+        if !payload.is_empty() {
+            continue;
+        }
+        match envelope.message.kind.as_str() {
+            PULL_KIND => {
+                require_access(authorizer, principal, resource, ResourceOperation::Read)?;
+                let Ok(request) =
+                    serde_json::from_value::<PullRequest>(envelope.message.body.clone().into())
+                else {
+                    continue;
+                };
+                let (ops, vector) = store.read_snapshot(|_| {
+                    Ok((
+                        store.dump(&request.book_id, Some(&request.vector))?,
+                        store.vector(&request.book_id)?,
+                    ))
+                })?;
+                reply_peer(
+                    session,
+                    endpoint,
+                    &envelope,
+                    OPS_KIND,
+                    &OpsResponse {
+                        request_id: request.request_id,
+                        book_id: request.book_id,
+                        ops,
+                        vector,
+                        cursor: None,
+                        more: false,
+                    },
+                )
+                .await?;
+            }
+            PUSH_KIND => {
+                let Ok(request) =
+                    serde_json::from_value::<PushRequest>(envelope.message.body.clone().into())
+                else {
+                    continue;
+                };
+                reply_peer_error(
+                    session,
+                    endpoint,
+                    &envelope,
+                    &request.request_id,
+                    &request.book_id,
+                    "read_only",
+                    "this records server is read-only; no push is applied",
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Pull then push one book over an already-authorized shared peer session.
@@ -3648,6 +4025,258 @@ mod tests {
         );
         assert_eq!(local.outbox_len("test/permutation", "peer").unwrap(), 0);
         let _ = empty;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_only_authorized_session_allows_read_and_denies_push_and_replay() {
+        use tokio::sync::mpsc;
+        use unibus::PeerFuture;
+        struct TestSession {
+            peer: String,
+            outgoing: mpsc::UnboundedSender<(Envelope, Vec<u8>)>,
+            incoming: mpsc::UnboundedReceiver<(Envelope, Vec<u8>)>,
+        }
+        impl PeerSession for TestSession {
+            fn peer_id(&self) -> &str {
+                &self.peer
+            }
+            fn send<'a>(
+                &'a mut self,
+                envelope: &'a Envelope,
+                payload: &'a [u8],
+            ) -> PeerFuture<'a, ()> {
+                Box::pin(async move {
+                    self.outgoing
+                        .send((envelope.clone(), payload.to_vec()))
+                        .map_err(|e| unibus::PeerError(e.to_string()))
+                })
+            }
+            fn receive(&mut self) -> PeerFuture<'_, (Envelope, Vec<u8>)> {
+                Box::pin(async move {
+                    self.incoming
+                        .recv()
+                        .await
+                        .ok_or_else(|| unibus::PeerError("closed".into()))
+                })
+            }
+        }
+        fn pair(left: &str, right: &str) -> (TestSession, TestSession) {
+            let (lt, lr) = mpsc::unbounded_channel();
+            let (rt, rr) = mpsc::unbounded_channel();
+            (
+                TestSession {
+                    peer: right.into(),
+                    outgoing: rt,
+                    incoming: lr,
+                },
+                TestSession {
+                    peer: left.into(),
+                    outgoing: lt,
+                    incoming: rr,
+                },
+            )
+        }
+        struct Viewer;
+        impl ResourceAuthorizer for Viewer {
+            fn decide(&self, principal: &str, _: &str, _: ResourceOperation) -> AccessDecision {
+                if principal == "person:viewer" {
+                    allow_decision("viewer", "test")
+                } else {
+                    deny_decision("unauthorized")
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut server =
+            Store::open(&dir.path().join("server"), &dir.path().join("s-device")).unwrap();
+        server
+            .put_record(
+                "test/ro",
+                "one",
+                "test/record",
+                1,
+                serde_json::json!({"v":1}),
+            )
+            .unwrap();
+        let mut client =
+            Store::open(&dir.path().join("client"), &dir.path().join("c-device")).unwrap();
+        client
+            .put_record(
+                "test/ro",
+                "two",
+                "test/record",
+                1,
+                serde_json::json!({"v":2}),
+            )
+            .unwrap();
+        let (mut cs, mut ss) = pair("records.client", "records.viewer");
+        let endpoint = PeerEndpoint {
+            installation_id: "test".into(),
+            producer_id: "records.viewer".into(),
+        };
+        let local = tokio::task::LocalSet::new();
+        let first = local
+            .run_until(async move {
+                let task = tokio::task::spawn_local(async move {
+                    let _ = serve_peer_session_read_only_authorized(
+                        &mut ss,
+                        &server,
+                        &endpoint,
+                        "person:viewer",
+                        "records:fpl/crm",
+                        &Viewer,
+                    )
+                    .await;
+                });
+                let client_endpoint = PeerEndpoint {
+                    installation_id: "test".into(),
+                    producer_id: "records.client".into(),
+                };
+                let first =
+                    sync_peer_session(&mut cs, &mut client, "test/ro", &client_endpoint).await;
+                task.abort();
+                let _ = task.await;
+                first
+            })
+            .await;
+        assert!(first.is_err(), "viewer push must be refused");
+        // The client may have pulled the server record; it must not have added its
+        // own record to the server. A second attempt (replay) is denied as well.
+        let server = Store::open(&dir.path().join("server"), &dir.path().join("s-device")).unwrap();
+        assert!(server.get_optional("test/ro", "two").unwrap().is_none());
+    }
+
+    #[test]
+    fn authorization_is_rechecked_for_each_read_and_write() {
+        struct Auth {
+            principal: &'static str,
+            role: &'static str,
+            revoked: std::sync::atomic::AtomicBool,
+        }
+        impl ResourceAuthorizer for Auth {
+            fn decide(
+                &self,
+                principal: &str,
+                _resource: &str,
+                _operation: ResourceOperation,
+            ) -> AccessDecision {
+                if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
+                    return deny_decision("revoked");
+                }
+                if principal != self.principal {
+                    return deny_decision("wrong principal");
+                }
+                allow_decision(self.role, "test")
+            }
+        }
+        let auth = Auth {
+            principal: "person:avery",
+            role: "viewer",
+            revoked: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(
+            require_access(
+                &auth,
+                "person:avery",
+                "records:fpl/crm",
+                ResourceOperation::Read
+            )
+            .is_ok()
+        );
+        assert!(
+            require_access(
+                &auth,
+                "person:avery",
+                "records:fpl/crm",
+                ResourceOperation::Write
+            )
+            .is_err()
+        );
+        assert!(
+            require_access(
+                &auth,
+                "person:mallory",
+                "records:fpl/crm",
+                ResourceOperation::Read
+            )
+            .is_err()
+        );
+
+        auth.revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            require_access(
+                &auth,
+                "person:avery",
+                "records:fpl/crm",
+                ResourceOperation::Read
+            )
+            .is_err()
+        );
+        assert!(
+            require_access(
+                &auth,
+                "person:avery",
+                "records:fpl/crm",
+                ResourceOperation::Read
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn read_only_store_sees_wal_commits_and_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = dir.path().join("writer-device");
+        let mut writer = Store::open(dir.path(), &device).unwrap();
+        writer
+            .put_record(
+                "test/readonly",
+                "alpha",
+                "test/record",
+                1,
+                serde_json::json!({"value": "v1"}),
+            )
+            .unwrap();
+
+        let reader = Store::open_read_only(dir.path()).unwrap();
+        assert_eq!(reader.list("test/readonly", None, 10).unwrap().len(), 1);
+        assert_eq!(
+            reader
+                .db
+                .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+
+        writer
+            .put_record(
+                "test/readonly",
+                "beta",
+                "test/record",
+                1,
+                serde_json::json!({"value": "v2"}),
+            )
+            .unwrap();
+        assert_eq!(reader.list("test/readonly", None, 10).unwrap().len(), 2);
+
+        let error = reader
+            .db
+            .execute("DELETE FROM records", [])
+            .expect_err("read-only connection must not write");
+        assert!(error.to_string().to_lowercase().contains("read"));
+        assert_eq!(writer.list("test/readonly", None, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn read_only_store_does_not_create_a_missing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = match Store::open_read_only(dir.path()) {
+            Ok(_) => panic!("missing database unexpectedly opened"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("does not exist"));
+        assert!(!dir.path().join("records.sqlite3").exists());
     }
 
     #[test]

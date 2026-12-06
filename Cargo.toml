@@ -26,6 +26,7 @@ toml = "0.8"
 ureq = "2"
 uuid = { version = "1", features = ["v4"] }
 unibus = { git = "https://github.com/mycelium-linux/unibus.git", rev = "8bf8f79" }
+mycelium-peer-protocol = { git = "https://github.com/mycelium-linux/mycelium.git", rev = "ab47aea" }
 
 [[bin]]
 name = "records"

@@ -151,6 +151,24 @@ The provider exchanges vectors, returns ops missing from the caller, and accepts
 ops the caller has that the provider lacks. `op_id` makes re-delivery
 idempotent.
 
+### Read-only serving
+
+A viewer must not be given the writer SQLite connection. Open the store
+read-only for local inspection, or run a read-only Unibus provider that answers
+`records.sync.pull.v1` and rejects every `records.sync.push.v1` before it reaches
+SQLite:
+
+```sh
+records --root ~/.local/share/fungos/records --read-only list \
+  --book personal/avery/contacts
+records --root ~/.local/share/fungos/records serve-read-only \
+  --config ~/.config/unibus/records-viewer.json
+```
+
+The read-only path does not create directories, migrate schema, write a device
+id, change WAL mode, or use SQLite's `immutable` flag. A live viewer reads over
+the authenticated peer/session boundary, not a writable database handle.
+
 ### SSH fallback
 
 ```sh
