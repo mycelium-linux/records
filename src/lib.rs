@@ -638,6 +638,7 @@ impl Store {
                updated_hlc INTEGER NOT NULL,
                deleted INTEGER NOT NULL DEFAULT 0,
                origin TEXT NOT NULL DEFAULT '',
+               tiebreak TEXT NOT NULL DEFAULT '',
                PRIMARY KEY(book_id, entity_id)
              );
              CREATE INDEX IF NOT EXISTS records_book ON records(book_id);
@@ -684,6 +685,17 @@ impl Store {
         if !has_origin {
             db.execute(
                 "ALTER TABLE records ADD COLUMN origin TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        let has_tiebreak: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name='tiebreak')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_tiebreak {
+            db.execute(
+                "ALTER TABLE records ADD COLUMN tiebreak TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
@@ -763,6 +775,10 @@ impl Store {
 
     /// Remove delivered ops. A lost ack is repaired by the next vector exchange;
     /// applying an op twice is already idempotent.
+    ///
+    /// Callers that received an authenticated remote vector should prefer
+    /// [`Self::ack_outbox_confirmed`], which never clears an op the peer did not
+    /// acknowledge.
     pub fn ack_outbox(&self, book: &str, peer: &str, ops: &[Op]) -> anyhow::Result<()> {
         let tx = self.db.unchecked_transaction()?;
         for op in ops {
@@ -773,6 +789,33 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Remove only ops covered by the peer's authenticated post-push vector.
+    ///
+    /// A lost ACK, a partial push, or an ACK for the wrong batch leaves the
+    /// uncovered rows durable for the next anti-entropy attempt. Returns the
+    /// number removed.
+    pub fn ack_outbox_confirmed(
+        &self,
+        book: &str,
+        peer: &str,
+        ops: &[Op],
+        remote: &Vector,
+    ) -> anyhow::Result<usize> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut removed = 0;
+        for op in ops {
+            if remote.devices.get(&op.device_id).copied().unwrap_or(0) < op.seq {
+                continue;
+            }
+            removed += tx.execute(
+                "DELETE FROM outbox WHERE book_id=?1 AND peer_id=?2 AND op_id=?3",
+                params![book, peer, op.op_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Keep failed ops durable and back them off without blocking the local
@@ -1740,8 +1783,8 @@ fn apply_projection(db: &Connection, op: &Op) -> anyhow::Result<()> {
     };
     let revision = revision(&fields);
     db.execute(
-        "INSERT INTO records(book_id,entity_id,schema_id,schema_version,revision,fields,updated_hlc,deleted,origin)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        "INSERT INTO records(book_id,entity_id,schema_id,schema_version,revision,fields,updated_hlc,deleted,origin,tiebreak)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
          ON CONFLICT(book_id,entity_id) DO UPDATE SET
            schema_id=excluded.schema_id,
            schema_version=excluded.schema_version,
@@ -1749,9 +1792,12 @@ fn apply_projection(db: &Connection, op: &Op) -> anyhow::Result<()> {
            fields=excluded.fields,
            updated_hlc=excluded.updated_hlc,
            deleted=excluded.deleted,
-           origin=excluded.origin
+           origin=excluded.origin,
+           tiebreak=excluded.tiebreak
          WHERE excluded.updated_hlc > records.updated_hlc
-            OR (excluded.updated_hlc = records.updated_hlc AND excluded.origin >= records.origin)",
+            OR (excluded.updated_hlc = records.updated_hlc
+                AND (excluded.origin > records.origin
+                     OR (excluded.origin = records.origin AND excluded.tiebreak > records.tiebreak)))",
         params![
             op.book_id,
             op.entity_id,
@@ -1762,6 +1808,7 @@ fn apply_projection(db: &Connection, op: &Op) -> anyhow::Result<()> {
             op.hlc as i64,
             deleted as i64,
             op.device_id,
+            op.op_id,
         ],
     )?;
     Ok(())
@@ -2232,6 +2279,11 @@ pub struct AckResponse {
     request_id: String,
     book_id: String,
     applied: usize,
+    /// Authenticated post-push vector. Older peers omit it; the client then
+    /// performs a second pull to prove the pushed ops are present before the
+    /// outbox can be cleared.
+    #[serde(default)]
+    vector: Option<Vector>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2329,10 +2381,12 @@ fn serve_unibus(store: &mut Store, config: &Path) -> anyhow::Result<()> {
                         &error.to_string(),
                     )?;
                 } else {
+                    let vector = store.vector(&request.book_id)?;
                     let response = AckResponse {
                         request_id: request.request_id,
                         book_id: request.book_id,
                         applied,
+                        vector: Some(vector),
                     };
                     reply(&client, &envelope, ACK_KIND, &response)?;
                 }
@@ -2499,7 +2553,7 @@ pub async fn handle_peer_frame(
                         reply_peer_error(
                             session,
                             endpoint,
-                            &envelope,
+                            envelope,
                             &request.request_id,
                             &request.book_id,
                             "pull_failed",
@@ -2509,7 +2563,7 @@ pub async fn handle_peer_frame(
                         return Ok(true);
                     }
                 };
-                reply_peer(session, endpoint, &envelope, OPS_KIND, &response).await?;
+                reply_peer(session, endpoint, envelope, OPS_KIND, &response).await?;
             }
             PUSH_KIND => {
                 let Ok(request) =
@@ -2532,7 +2586,7 @@ pub async fn handle_peer_frame(
                     reply_peer_error(
                         session,
                         endpoint,
-                        &envelope,
+                        envelope,
                         &request.request_id,
                         &request.book_id,
                         "push_failed",
@@ -2540,17 +2594,15 @@ pub async fn handle_peer_frame(
                     )
                     .await?;
                 } else {
-                    reply_peer(
-                        session,
-                        endpoint,
-                        &envelope,
-                        ACK_KIND,
-                        &AckResponse {
+                    reply_peer(session, endpoint, envelope, ACK_KIND, &{
+                        let vector = store.vector(&request.book_id)?;
+                        AckResponse {
                             request_id: request.request_id,
                             book_id: request.book_id,
                             applied,
-                        },
-                    )
+                            vector: Some(vector),
+                        }
+                    })
                     .await?;
                 }
             }
@@ -2600,7 +2652,6 @@ pub async fn sync_peer_session(
             None => break,
         }
     }
-
     // Push the same way: a backlog larger than a frame goes in several.
     let push_ops = store.dump(book, Some(&remote))?;
     let mut pushed = 0;
@@ -2620,6 +2671,21 @@ pub async fn sync_peer_session(
         let ack: AckResponse = wait_peer(session, ACK_KIND, &request_id).await?;
         if ack.book_id != book {
             bail!("peer acknowledged {}", ack.book_id);
+        }
+        remote = match ack.vector {
+            Some(vector) => vector,
+            // Compatibility with a peer that predates the vector in ACK: read
+            // the remote vector back over the same authenticated session. The
+            // caller still cannot clear the outbox unless this covers the push.
+            None => pull_remote_vector(session, endpoint, book, &remote).await?,
+        };
+        let missing = chunk
+            .iter()
+            .filter(|op| remote.devices.get(&op.device_id).copied().unwrap_or(0) < op.seq)
+            .map(|op| op.op_id.as_str())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            bail!("peer ACK did not cover pushed ops: {}", missing.join(","));
         }
         pushed += chunk.len();
     }
@@ -2645,6 +2711,31 @@ fn push_chunk_len(ops: &[Op]) -> usize {
         }
     }
     ops.len().max(1)
+}
+
+async fn pull_remote_vector(
+    session: &mut dyn PeerSession,
+    endpoint: &PeerEndpoint,
+    book: &str,
+    local: &Vector,
+) -> anyhow::Result<Vector> {
+    let request_id = Uuid::new_v4().to_string();
+    send_peer(
+        session,
+        endpoint,
+        PULL_KIND,
+        &PullRequest {
+            request_id: request_id.clone(),
+            book_id: book.into(),
+            vector: local.clone(),
+        },
+    )
+    .await?;
+    let response: OpsResponse = wait_peer(session, OPS_KIND, &request_id).await?;
+    if response.book_id != book {
+        bail!("peer answered for {}", response.book_id);
+    }
+    Ok(response.vector)
 }
 
 async fn send_peer<T: Serialize>(
@@ -3328,6 +3419,133 @@ mod tests {
         );
     }
 
+    fn materialized_json(store: &Store, book: &str, id: &str) -> serde_json::Value {
+        let record = store.get(book, id).unwrap();
+        serde_json::json!({
+            "schema_id": record.schema_id,
+            "schema_version": record.schema_version,
+            "revision": record.revision,
+            "fields": record.fields,
+            "updated_hlc": record.updated_hlc,
+            "deleted": record.deleted,
+            "origin": record.origin,
+        })
+    }
+
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let mut rest = items.to_vec();
+            rest.remove(index);
+            for mut tail in permutations(&rest) {
+                let mut perm = vec![item.clone()];
+                perm.append(&mut tail);
+                out.push(perm);
+            }
+        }
+        out
+    }
+
+    fn manual_op(device: &str, seq: u64, hlc: u64, value: &str) -> Op {
+        let mut op = Op {
+            op_id: String::new(),
+            book_id: "test/permutation".into(),
+            device_id: device.into(),
+            seq,
+            hlc,
+            kind: "record.put".into(),
+            entity_id: "entity-1".into(),
+            body: serde_json::json!({
+                "schema_id": "test/record",
+                "schema_version": 1,
+                "fields": {"value": value}
+            }),
+        };
+        op.op_id = op_id(&op).unwrap();
+        op
+    }
+
+    #[test]
+    fn sanitized_permutations_materialize_the_same_record() {
+        let ops = vec![
+            manual_op("device-a", 1, 100, "a1"),
+            manual_op("device-a", 2, 100, "a2"),
+            manual_op("device-b", 1, 100, "b1"),
+            manual_op("device-b", 2, 100, "b2"),
+        ];
+        let mut expected = None;
+        for (index, permutation) in permutations(&ops).into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path(), &dir.path().join("device")).unwrap();
+            for op in &permutation {
+                store.apply_op(op).unwrap();
+            }
+            let materialized = materialized_json(&store, "test/permutation", "entity-1");
+            match &expected {
+                Some(expected) => assert_eq!(
+                    &materialized, expected,
+                    "permutation {index} produced a different materialized record"
+                ),
+                None => expected = Some(materialized),
+            }
+            assert_eq!(
+                store.dump("test/permutation", None).unwrap().len(),
+                ops.len()
+            );
+        }
+    }
+
+    #[test]
+    fn lost_ack_keeps_outbox_until_remote_vector_covers_the_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut local =
+            Store::open(&dir.path().join("local"), &dir.path().join("device-local")).unwrap();
+        let mut remote = Store::open(
+            &dir.path().join("remote"),
+            &dir.path().join("device-remote"),
+        )
+        .unwrap();
+        local
+            .set_sync_peers("test/permutation", &["peer".into()])
+            .unwrap();
+        let op = local
+            .put_record(
+                "test/permutation",
+                "entity-1",
+                "test/record",
+                1,
+                serde_json::json!({"value": "local"}),
+            )
+            .unwrap();
+        let pending = local
+            .pending_outbox("test/permutation", "peer", u64::MAX, 10)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+
+        let empty = remote.vector("test/permutation").unwrap();
+        assert_eq!(
+            local
+                .ack_outbox_confirmed("test/permutation", "peer", &pending, &empty)
+                .unwrap(),
+            0
+        );
+        assert_eq!(local.outbox_len("test/permutation", "peer").unwrap(), 1);
+
+        remote.apply_op(&op).unwrap();
+        remote.apply_op(&op).unwrap();
+        let covered = remote.vector("test/permutation").unwrap();
+        assert_eq!(
+            local
+                .ack_outbox_confirmed("test/permutation", "peer", &pending, &covered)
+                .unwrap(),
+            1
+        );
+        assert_eq!(local.outbox_len("test/permutation", "peer").unwrap(), 0);
+    }
+
     #[test]
     fn re_appending_the_same_fact_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -3415,9 +3633,15 @@ mod tests {
     fn the_store_names_the_books_it_holds() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path(), &dir.path().join("device")).unwrap();
-        store.append("test/agents/a", "evt:1", "record.put", event("hi")).unwrap();
-        store.append("test/agents/b", "evt:1", "record.put", event("hi")).unwrap();
-        store.append("test/contacts", "ada", "record.put", event("hi")).unwrap();
+        store
+            .append("test/agents/a", "evt:1", "record.put", event("hi"))
+            .unwrap();
+        store
+            .append("test/agents/b", "evt:1", "record.put", event("hi"))
+            .unwrap();
+        store
+            .append("test/contacts", "ada", "record.put", event("hi"))
+            .unwrap();
 
         assert_eq!(
             store.books().unwrap(),
@@ -3547,6 +3771,18 @@ mod tests {
                 serde_json::json!({"display_name": "Ada Lovelace"}),
             )
             .unwrap();
+        client
+            .set_sync_peers("test/contacts", &["records.studio".into()])
+            .unwrap();
+        let local = client
+            .put_record(
+                "test/contacts",
+                "grace",
+                "fungos.contacts/contact",
+                1,
+                serde_json::json!({"display_name": "Grace Hopper"}),
+            )
+            .unwrap();
 
         let (mut client_session, mut server_session) = pair("records.macbook", "records.studio");
         let server_endpoint = PeerEndpoint {
@@ -3569,8 +3805,27 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.pulled, 1);
-        assert_eq!(outcome.pushed, 0);
-        assert_eq!(client.list("test/contacts", None, 10).unwrap().len(), 1);
+        assert_eq!(outcome.pushed, 1);
+        assert_eq!(client.list("test/contacts", None, 10).unwrap().len(), 2);
+        assert!(
+            outcome
+                .remote
+                .devices
+                .get(&local.device_id)
+                .copied()
+                .unwrap_or(0)
+                >= local.seq,
+            "the ACK vector must cover the pushed local op"
+        );
+        let pending = client
+            .pending_outbox("test/contacts", "records.studio", u64::MAX, 10)
+            .unwrap();
+        assert_eq!(
+            client
+                .ack_outbox_confirmed("test/contacts", "records.studio", &pending, &outcome.remote)
+                .unwrap(),
+            1
+        );
         server_task.abort();
     }
 
@@ -3623,7 +3878,7 @@ mod tests {
         );
 
         store
-            .defer_outbox("test/contacts", "peer-a", &[local.clone()], 100)
+            .defer_outbox("test/contacts", "peer-a", std::slice::from_ref(&local), 100)
             .unwrap();
         assert!(
             store
