@@ -3821,6 +3821,31 @@ mod tests {
     }
 
     #[test]
+    fn sanitized_divergent_hlc_scale_is_deterministic_without_normalizing_it() {
+        // Sanitized shape of the production transmog conflict: one op carries
+        // a millisecond-scale HLC, the other a microsecond-scale HLC. The
+        // documented numeric order picks the larger value; no history rewrite
+        // or unit guess is performed here.
+        let ms = manual_op("device-ms", 1, 1_795_925_527_509, "studio");
+        let us = manual_op("device-us", 1, 1_795_910_961_175_467, "neo-agora");
+        let mut expected = None;
+        for order in [vec![ms.clone(), us.clone()], vec![us, ms]] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path(), &dir.path().join("device")).unwrap();
+            for op in order {
+                store.apply_op(&op).unwrap();
+            }
+            let record = store.get("test/permutation", "entity-1").unwrap();
+            assert_eq!(record.fields["value"], "neo-agora");
+            let json = materialized_json(&store, "test/permutation", "entity-1");
+            match &expected {
+                Some(expected) => assert_eq!(&json, expected),
+                None => expected = Some(json),
+            }
+        }
+    }
+
+    #[test]
     fn equal_hlc_and_origin_prefers_a_tombstone() {
         let dir = tempfile::tempdir().unwrap();
         let mut put = manual_op("same-device", 1, 500, "live");
