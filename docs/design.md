@@ -42,6 +42,44 @@ Each side publishes a vector:
 The peer sends ops with `seq > vector[device]`. The receiver verifies the op id,
 applies the projection, and appends the op. No global order is assumed.
 
+## Materialization order
+
+The projection is deterministic under reordering and restart. For one entity,
+the winning op is the greatest under:
+
+```text
+(updated_hlc, origin, deleted, op_id)
+```
+
+- Higher `updated_hlc` wins.
+- Equal HLC is ordered by the lexical `origin` (the existing policy).
+- Equal HLC **and** origin prefers a tombstone over a live write, then the
+  lexical `op_id`. A delete can therefore never be resurrected by an
+  equal-HLC/equal-origin put.
+- Replaying an already-durable op re-applies the projection, so a restart or a
+  partial older writer heals a missing/stale materialized row without deleting
+  or rewriting the op log.
+
+`updated_hlc` is producer-supplied. This ordering is deterministic across
+permutations; it does not normalize a producer that mixed millisecond and
+microsecond HLC scales. That is a separate clock migration and must not be
+fixed by silently rewriting history.
+
+## ACK reconciliation
+
+`records.sync.ack.v1` carries exact durable receipts:
+
+```json
+{"book_id":"…","op_id":"op-…","digest":"blake3:…","peer_id":"records.studio"}
+```
+
+The sender clears an outbox row only when the receipt matches the exact book,
+op id and body digest it sent, and the ACK came from the authenticated peer it
+dialled. A vector is a resume hint, not an acknowledgement: vector coverage,
+counts, HLC, or an unauthenticated “applied N” claim never clear a row. A lost,
+empty, partial, wrong-book, wrong-peer, wrong-op or wrong-digest ACK leaves the
+row durable for retry. An old peer that omits receipts acknowledges nothing.
+
 ## Why SQLite
 
 SQLite is the local materialized view and index, not the sync authority. It
