@@ -613,7 +613,7 @@ impl Store {
         // batch below, the journal-mode switch ran before `busy_timeout` and a
         // second process opening the store got `database is locked` instead of
         // waiting its turn.
-        db.busy_timeout(Duration::from_millis(5000))?;
+        db.busy_timeout(Duration::from_millis(busy_timeout_ms()))?;
         set_wal(&db)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -704,19 +704,19 @@ impl Store {
     /// This is host policy, not a Spore-visible option. New local ops are
     /// inserted into a durable per-peer outbox in the same SQLite transaction.
     pub fn set_sync_peers(&self, book: &str, peers: &[String]) -> anyhow::Result<()> {
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute("DELETE FROM sync_peers WHERE book_id=?1", params![book])?;
-        for peer in peers {
-            if peer.trim().is_empty() {
-                continue;
+        retry_write(|| immediate(&self.db, |tx| {
+            tx.execute("DELETE FROM sync_peers WHERE book_id=?1", params![book])?;
+            for peer in peers {
+                if peer.trim().is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO sync_peers(book_id,peer_id) VALUES(?1,?2)",
+                    params![book, peer],
+                )?;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO sync_peers(book_id,peer_id) VALUES(?1,?2)",
-                params![book, peer],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        }))
     }
 
     pub fn sync_peers(&self, book: &str) -> anyhow::Result<Vec<String>> {
@@ -764,15 +764,15 @@ impl Store {
     /// Remove delivered ops. A lost ack is repaired by the next vector exchange;
     /// applying an op twice is already idempotent.
     pub fn ack_outbox(&self, book: &str, peer: &str, ops: &[Op]) -> anyhow::Result<()> {
-        let tx = self.db.unchecked_transaction()?;
-        for op in ops {
-            tx.execute(
-                "DELETE FROM outbox WHERE book_id=?1 AND peer_id=?2 AND op_id=?3",
-                params![book, peer, op.op_id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        retry_write(|| immediate(&self.db, |tx| {
+            for op in ops {
+                tx.execute(
+                    "DELETE FROM outbox WHERE book_id=?1 AND peer_id=?2 AND op_id=?3",
+                    params![book, peer, op.op_id],
+                )?;
+            }
+            Ok(())
+        }))
     }
 
     /// Keep failed ops durable and back them off without blocking the local
@@ -784,17 +784,17 @@ impl Store {
         ops: &[Op],
         next_attempt_hlc: u64,
     ) -> anyhow::Result<()> {
-        let tx = self.db.unchecked_transaction()?;
-        for op in ops {
-            tx.execute(
-                "UPDATE outbox
-                 SET attempts=attempts+1, next_attempt_hlc=?4
-                 WHERE book_id=?1 AND peer_id=?2 AND op_id=?3",
-                params![book, peer, op.op_id, next_attempt_hlc as i64],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+        retry_write(|| immediate(&self.db, |tx| {
+            for op in ops {
+                tx.execute(
+                    "UPDATE outbox
+                     SET attempts=attempts+1, next_attempt_hlc=?4
+                     WHERE book_id=?1 AND peer_id=?2 AND op_id=?3",
+                    params![book, peer, op.op_id, next_attempt_hlc as i64],
+                )?;
+            }
+            Ok(())
+        }))
     }
 
     pub fn next_seq(&self, book: &str) -> anyhow::Result<u64> {
@@ -904,48 +904,46 @@ impl Store {
         // retry, because the op that failed can never be applied by a peer
         // either. `BEGIN IMMEDIATE` takes SQLite's write lock before the read,
         // and `busy_timeout` makes the other writer wait instead of failing.
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let seq = next_seq_on(&tx, book, device_id)?;
-        let mut op = Op {
-            op_id: String::new(),
-            book_id: book.into(),
-            device_id: device_id.into(),
-            seq,
-            hlc,
-            kind: kind.into(),
-            entity_id: entity_id.into(),
-            body,
-        };
-        op.op_id = op_id(&op)?;
-        apply_projection(&tx, &op)?;
-        let body = serde_json::to_string(&op.body)?;
-        tx.execute(
-            "INSERT INTO ops(op_id,book_id,device_id,seq,hlc,kind,entity_id,body)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                op.op_id,
-                op.book_id,
-                op.device_id,
-                op.seq as i64,
-                op.hlc as i64,
-                op.kind,
-                op.entity_id,
-                body
-            ],
-        )?;
-        // Only local device writes enter the outbox. Remote apply never echoes
-        // an op back to the peer it came from.
-        if op.device_id == self.device_id {
+        retry_write(|| immediate(&self.db, |tx| {
+            let seq = next_seq_on(tx, book, device_id)?;
+            let mut op = Op {
+                op_id: String::new(),
+                book_id: book.into(),
+                device_id: device_id.into(),
+                seq,
+                hlc,
+                kind: kind.into(),
+                entity_id: entity_id.into(),
+                body: body.clone(),
+            };
+            op.op_id = op_id(&op)?;
+            apply_projection(tx, &op)?;
+            let encoded = serde_json::to_string(&op.body)?;
             tx.execute(
-                "INSERT OR IGNORE INTO outbox(book_id,peer_id,op_id,enqueued_hlc)
-                 SELECT ?1, peer_id, ?2, ?3 FROM sync_peers WHERE book_id=?1",
-                params![op.book_id, op.op_id, op.hlc as i64],
+                "INSERT INTO ops(op_id,book_id,device_id,seq,hlc,kind,entity_id,body)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    op.op_id,
+                    op.book_id,
+                    op.device_id,
+                    op.seq as i64,
+                    op.hlc as i64,
+                    op.kind,
+                    op.entity_id,
+                    encoded
+                ],
             )?;
-        }
-        tx.commit()?;
-        Ok(op)
+            // Only local device writes enter the outbox. Remote apply never echoes
+            // an op back to the peer it came from.
+            if op.device_id == self.device_id {
+                tx.execute(
+                    "INSERT OR IGNORE INTO outbox(book_id,peer_id,op_id,enqueued_hlc)
+                     SELECT ?1, peer_id, ?2, ?3 FROM sync_peers WHERE book_id=?1",
+                    params![op.book_id, op.op_id, op.hlc as i64],
+                )?;
+            }
+            Ok(op)
+        }))
     }
 
     /// Apply one materialized remote entry with last-writer-wins semantics.
@@ -1520,9 +1518,7 @@ impl Store {
         // re-delivery, which the protocol promises is harmless, into an error.
         // `INSERT OR IGNORE` inside one transaction makes exactly one applier
         // win; the loser writes nothing.
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        retry_write(|| immediate(&self.db, |tx| {
         let body = serde_json::to_string(&op.body)?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO ops(op_id,book_id,device_id,seq,hlc,kind,entity_id,body)
@@ -1565,9 +1561,9 @@ impl Store {
                 op.device_id
             );
         }
-        apply_projection(&tx, op)?;
-        tx.commit()?;
+        apply_projection(tx, op)?;
         Ok(())
+        }))
     }
 }
 
@@ -1589,6 +1585,92 @@ impl Contact {
             created: String::new(),
             last_modified: String::new(),
             raw_vcard: String::new(),
+        }
+    }
+}
+
+/// Bound how long a single connection waits for the write lock.
+///
+/// Five seconds was too short for a 650 MB store under a batch sync or a WAL
+/// checkpoint: the lock is legitimately held longer, and the caller saw
+/// `database is locked` (SQLITE_BUSY) instead of waiting. The default is a
+/// deliberate bound, not "forever"; retries below cover the rare longer hold.
+fn env_ms(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+fn busy_timeout_ms() -> u64 {
+    env_ms("FUNGOS_RECORDS_BUSY_TIMEOUT_MS", 30_000)
+}
+
+fn retry_deadline_ms() -> u64 {
+    env_ms("FUNGOS_RECORDS_RETRY_DEADLINE_MS", 60_000)
+}
+
+fn sqlite_is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    })
+}
+
+/// Retry a short write transaction while SQLite reports BUSY/LOCKED.
+///
+/// `busy_timeout` covers contention inside one statement, but a writer that
+/// loses the race just after its wait expires still returns SQLITE_BUSY. For a
+/// control-plane store that is a transient, not an answer: the caller retries
+/// with exponential backoff and jitter inside a fixed deadline, then gives up.
+/// Every wrapped transaction takes `BEGIN IMMEDIATE` and allocates its state
+/// inside the lock, so a retry is always safe.
+fn retry_write<T>(mut op: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let deadline = Instant::now() + Duration::from_millis(retry_deadline_ms());
+    let mut attempt: u32 = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if sqlite_is_busy(&error) && Instant::now() < deadline => {
+                attempt = attempt.saturating_add(1);
+                let base = 20u64.saturating_mul(1u64 << attempt.min(6));
+                let jitter = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as u64)
+                    .unwrap_or(0))
+                    % 41;
+                thread::sleep(Duration::from_millis(base + jitter));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Run `body` inside `BEGIN IMMEDIATE`, rolling back on any error.
+///
+/// `Connection::transaction_with_behavior` needs `&mut`, but several store
+/// methods take `&self`; issuing the statement directly keeps those signatures
+/// and still takes the write lock before the first read.
+fn immediate<T>(db: &Connection, mut body: impl FnMut(&Connection) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    match body(db) {
+        Ok(value) => match db.execute_batch("COMMIT") {
+            Ok(()) => Ok(value),
+            Err(error) => {
+                let _ = db.execute_batch("ROLLBACK");
+                Err(error.into())
+            }
+        },
+        Err(error) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(error)
         }
     }
 }
