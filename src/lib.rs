@@ -162,6 +162,18 @@ enum Cmd {
         #[arg(long)]
         peer: String,
     },
+    /// Collect delivered op history beyond a retention window.
+    Gc {
+        /// Keep at least this many newest delivered ops per (book, device).
+        #[arg(long, default_value_t = 10_000)]
+        keep_ops: u64,
+        /// Compact the database file after pruning.
+        #[arg(long, default_value_t = false)]
+        vacuum: bool,
+        /// Report what would be removed without deleting.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 pub fn run_cli() -> anyhow::Result<()> {
@@ -314,6 +326,24 @@ pub fn run_cli() -> anyhow::Result<()> {
         }
         Cmd::UnibusSync { book, config, peer } => {
             sync_unibus(&mut store, &book, &config, &peer)?;
+        }
+        Cmd::Gc {
+            keep_ops,
+            vacuum,
+            dry_run,
+        } => {
+            let report = store.gc_ops(keep_ops, dry_run)?;
+            println!(
+                "gc: deleted {} delivered op(s), kept {}, undelivered {} retained{}",
+                report.deleted,
+                report.kept,
+                report.undelivered,
+                if dry_run { " (dry run)" } else { "" }
+            );
+            if vacuum && !dry_run {
+                store.db.execute_batch("VACUUM;")?;
+                println!("gc: vacuumed {}", store.root.display());
+            }
         }
     }
     Ok(())
@@ -603,6 +633,16 @@ pub struct Store {
     pub device_id: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct GcReport {
+    /// Delivered op-log rows removed (or that would be removed on a dry run).
+    pub deleted: u64,
+    /// Op-log rows remaining after the collection.
+    pub kept: u64,
+    /// Rows still pending delivery (never collected).
+    pub undelivered: u64,
+}
+
 impl Store {
     pub fn open(root: &Path, device_path: &Path) -> anyhow::Result<Self> {
         fs::create_dir_all(root)?;
@@ -717,6 +757,45 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Collect delivered ops beyond the per-(book, device) retention window.
+    ///
+    /// The `records` table holds materialized state and is never touched.
+    /// Undelivered ops (still referenced by `outbox`) are never touched. Only
+    /// append-only history that every configured peer already received is
+    /// removed. With no peers, all local ops are delivered and only the newest
+    /// `keep_ops` per (book, device) are retained.
+    pub fn gc_ops(&mut self, keep_ops: u64, dry_run: bool) -> anyhow::Result<GcReport> {
+        let undelivered: i64 = self.db.query_row(
+            "SELECT COUNT(DISTINCT op_id) FROM outbox",
+            [],
+            |row| row.get(0),
+        )?;
+        let select = "SELECT o.op_id FROM ops o\n             WHERE o.op_id NOT IN (SELECT op_id FROM outbox)\n               AND o.seq <= (\n                 SELECT COALESCE(MAX(o2.seq), 0) - ?1 FROM ops o2\n                 WHERE o2.book_id = o.book_id AND o2.device_id = o.device_id)";
+        let deleted: i64 = self.db.query_row(
+            &format!("SELECT COUNT(*) FROM ({select})"),
+            params![keep_ops as i64],
+            |row| row.get(0),
+        )?;
+        if !dry_run && deleted > 0 {
+            self.db.execute(
+                &format!("DELETE FROM ops WHERE op_id IN ({select})"),
+                params![keep_ops as i64],
+            )?;
+            self.db.execute(
+                "INSERT INTO meta(key, value) VALUES('gc_at_hlc', ?1)\n                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![now_ms().to_string()],
+            )?;
+        }
+        let kept: i64 = self
+            .db
+            .query_row("SELECT COUNT(*) FROM ops", [], |row| row.get(0))?;
+        Ok(GcReport {
+            deleted: deleted as u64,
+            kept: kept as u64,
+            undelivered: undelivered as u64,
+        })
     }
 
     pub fn sync_peers(&self, book: &str) -> anyhow::Result<Vec<String>> {
@@ -2804,6 +2883,34 @@ fn wait_for<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gc_prunes_only_delivered_history_and_keeps_materialized_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("r"), &dir.path().join("device")).unwrap();
+        for i in 0..5 {
+            store
+                .put_record(
+                    "test/gc",
+                    &format!("e{i}"),
+                    "test.v1",
+                    1,
+                    serde_json::json!({"i": i}),
+                )
+                .unwrap();
+        }
+        assert_eq!(store.dump("test/gc", None).unwrap().len(), 5);
+        // No sync peers: every op is delivered, so the 3 oldest are collectable.
+        let report = store.gc_ops(2, false).unwrap();
+        assert_eq!((report.deleted, report.undelivered), (3, 0));
+        assert_eq!(store.dump("test/gc", None).unwrap().len(), 2);
+        // Materialized records are untouched.
+        assert_eq!(store.list("test/gc", None, 10).unwrap().len(), 5);
+        // Dry run reports without deleting.
+        let dry = store.gc_ops(0, true).unwrap();
+        assert_eq!(dry.deleted, 2);
+        assert_eq!(store.dump("test/gc", None).unwrap().len(), 2);
+    }
 
     const CARD: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:test-1\r\nFN:Sync Probe\r\nN:Probe;Sync;;;\r\nEMAIL;TYPE=WORK:sync-probe@example.invalid\r\nCREATED:20260102T030405Z\r\nREV:20260203T040506Z\r\nEND:VCARD\r\n";
 
