@@ -51,6 +51,22 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 const SYNC_PAGE_BYTES: usize = 256 * 1024;
 /// A catch-up that never terminates is a protocol bug, not a slow peer.
 const MAX_SYNC_PAGES: usize = 100_000;
+/// Newest delivered ops retained per (book, device) by garbage collection.
+pub const DEFAULT_KEEP_OPS: u64 = 10_000;
+/// Collectable delivered ops that trigger automatic compaction.
+pub const DEFAULT_AUTO_COMPACT_THRESHOLD_OPS: u64 = 1_000;
+/// Pages one bounded compaction may reclaim (about 4 MiB at 4 KiB pages).
+/// Compaction never runs a full `VACUUM`: a large store must not stall a
+/// writer behind a whole-file rewrite, so reclamation is incremental and
+/// repeated triggers make repeated bounded progress.
+pub const DEFAULT_COMPACT_MAX_PAGES: u64 = 1_000;
+/// Appends between automatic-compaction checks on the write path. The check
+/// itself is one indexed count, but it does not belong on every append.
+const AUTO_COMPACT_CHECK_EVERY_APPENDS: u64 = 256;
+/// Freelist size that, at a fifth or more of the file, also triggers
+/// automatic compaction even when few ops are collectable (for example after
+/// a manual `gc` deleted rows but reclaimed only its bounded share).
+const AUTO_COMPACT_FREELIST_MIN_PAGES: i64 = 1_024;
 
 #[derive(Parser)]
 #[command(version, about = "Local-first fungOS records")]
@@ -163,14 +179,21 @@ enum Cmd {
         peer: String,
     },
     /// Collect delivered op history beyond a retention window.
+    ///
+    /// Pruning always finishes with bounded incremental compaction and a
+    /// truncating WAL checkpoint; there is no full `VACUUM` path.
     Gc {
         /// Keep at least this many newest delivered ops per (book, device).
-        #[arg(long, default_value_t = 10_000)]
+        #[arg(long, default_value_t = DEFAULT_KEEP_OPS)]
         keep_ops: u64,
-        /// Compact the database file after pruning.
+        /// Legacy alias: compaction is already part of `gc`, bounded by
+        /// `--vacuum-pages`. Kept so existing invocations keep working.
         #[arg(long, default_value_t = false)]
         vacuum: bool,
-        /// Report what would be removed without deleting.
+        /// Maximum pages the finishing incremental vacuum may reclaim.
+        #[arg(long, default_value_t = DEFAULT_COMPACT_MAX_PAGES)]
+        vacuum_pages: u64,
+        /// Report what would be removed without deleting or compacting.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
@@ -329,9 +352,13 @@ pub fn run_cli() -> anyhow::Result<()> {
         }
         Cmd::Gc {
             keep_ops,
-            vacuum,
+            vacuum: _,
+            vacuum_pages,
             dry_run,
         } => {
+            let mut config = store.compaction_config();
+            config.max_pages = vacuum_pages;
+            store.set_compaction_config(config);
             let report = store.gc_ops(keep_ops, dry_run)?;
             println!(
                 "gc: deleted {} delivered op(s), kept {}, undelivered {} retained{}",
@@ -340,9 +367,19 @@ pub fn run_cli() -> anyhow::Result<()> {
                 report.undelivered,
                 if dry_run { " (dry run)" } else { "" }
             );
-            if vacuum && !dry_run {
-                store.db.execute_batch("VACUUM;")?;
-                println!("gc: vacuumed {}", store.root.display());
+            if let Some(compaction) = report.compaction {
+                println!(
+                    "gc: compaction auto_vacuum={} page_count={}->{} freelist={}->{} reclaimed={} wal_busy={} wal_log={} wal_checkpointed={}",
+                    compaction.auto_vacuum,
+                    compaction.page_count_before,
+                    compaction.page_count_after,
+                    compaction.freelist_before,
+                    compaction.freelist_after,
+                    compaction.pages_reclaimed,
+                    compaction.wal_busy,
+                    compaction.wal_log_pages,
+                    compaction.wal_checkpointed_pages
+                );
             }
         }
     }
@@ -631,6 +668,91 @@ pub struct Store {
     root: PathBuf,
     pub db: Connection,
     pub device_id: String,
+    compaction: CompactionConfig,
+    appends_since_compact_check: u64,
+}
+
+/// When and how hard the store compacts itself.
+///
+/// Automatic compaction runs on open and periodically on append, only when
+/// at least `threshold_ops` delivered ops are collectable beyond the
+/// `keep_ops` retention window (or the freelist is both large and a large
+/// share of the file). Undelivered ops referenced by the outbox are never
+/// collected, and the newest `keep_ops` per (book, device) always survive,
+/// so a peer that has been away still finds its catch-up window. Each run
+/// reclaims at most `max_pages` pages. A compaction failure is logged and
+/// never fails the open or append that triggered it.
+///
+/// `Store::open` reads overrides from the environment:
+/// `FUNGOS_RECORDS_AUTO_COMPACT=0` disables it, and
+/// `FUNGOS_RECORDS_KEEP_OPS`, `FUNGOS_RECORDS_AUTO_COMPACT_THRESHOLD_OPS`
+/// and `FUNGOS_RECORDS_COMPACT_MAX_PAGES` tune the numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CompactionConfig {
+    pub enabled: bool,
+    pub keep_ops: u64,
+    pub threshold_ops: u64,
+    pub max_pages: u64,
+    pub check_every_appends: u64,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keep_ops: DEFAULT_KEEP_OPS,
+            threshold_ops: DEFAULT_AUTO_COMPACT_THRESHOLD_OPS,
+            max_pages: DEFAULT_COMPACT_MAX_PAGES,
+            check_every_appends: AUTO_COMPACT_CHECK_EVERY_APPENDS,
+        }
+    }
+}
+
+impl CompactionConfig {
+    fn from_env() -> Self {
+        let mut config = Self::default();
+        if let Ok(value) = std::env::var("FUNGOS_RECORDS_AUTO_COMPACT") {
+            config.enabled = !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            );
+        }
+        let tune = |name: &str, field: &mut u64| {
+            if let Ok(value) = std::env::var(name)
+                && let Ok(parsed) = value.trim().parse::<u64>()
+            {
+                *field = parsed;
+            }
+        };
+        tune("FUNGOS_RECORDS_KEEP_OPS", &mut config.keep_ops);
+        tune(
+            "FUNGOS_RECORDS_AUTO_COMPACT_THRESHOLD_OPS",
+            &mut config.threshold_ops,
+        );
+        tune("FUNGOS_RECORDS_COMPACT_MAX_PAGES", &mut config.max_pages);
+        config
+    }
+}
+
+/// What one bounded compaction did to the database file.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CompactionReport {
+    /// `PRAGMA auto_vacuum`: 0 none (legacy file), 1 full, 2 incremental.
+    pub auto_vacuum: i64,
+    pub page_count_before: i64,
+    pub page_count_after: i64,
+    pub freelist_before: i64,
+    pub freelist_after: i64,
+    /// Freelist pages returned to the filesystem, bounded by the request.
+    pub pages_reclaimed: i64,
+    /// The incremental vacuum could not run (another connection held the
+    /// store); reclamation is deferred to the next trigger, not lost.
+    pub incremental_vacuum_busy: bool,
+    /// `wal_checkpoint(TRUNCATE)` found readers/writers in the way, so the
+    /// WAL was not truncated this time.
+    pub wal_busy: bool,
+    pub wal_log_pages: i64,
+    pub wal_checkpointed_pages: i64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -641,10 +763,21 @@ pub struct GcReport {
     pub kept: u64,
     /// Rows still pending delivery (never collected).
     pub undelivered: u64,
+    /// The bounded compaction that finished the collection; `None` on a
+    /// dry run.
+    pub compaction: Option<CompactionReport>,
 }
 
 impl Store {
     pub fn open(root: &Path, device_path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_compaction(root, device_path, CompactionConfig::from_env())
+    }
+
+    pub fn open_with_compaction(
+        root: &Path,
+        device_path: &Path,
+        compaction: CompactionConfig,
+    ) -> anyhow::Result<Self> {
         fs::create_dir_all(root)?;
         fs::create_dir_all(root.join("keys"))?;
         let db = Connection::open(root.join("records.sqlite3"))?;
@@ -654,6 +787,13 @@ impl Store {
         // second process opening the store got `database is locked` instead of
         // waiting its turn.
         db.busy_timeout(Duration::from_millis(5000))?;
+        // Incremental auto-vacuum must be chosen before the first table
+        // exists; afterwards SQLite only honours a change across a full
+        // VACUUM. New stores therefore get it here, and existing stores are
+        // left exactly as they are: opening a legacy file never rewrites it.
+        // Their freelist simply waits for an operator-chosen migration,
+        // while gc still checkpoints the WAL and reports the mode.
+        set_incremental_auto_vacuum_for_new_db(&db)?;
         set_wal(&db)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -727,16 +867,27 @@ impl Store {
                 [],
             )?;
         }
-        let store = Self {
+        let mut store = Self {
             root: root.to_path_buf(),
             db,
             device_id,
+            compaction,
+            appends_since_compact_check: 0,
         };
         store.db.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('device_id',?1)",
             params![store.device_id],
         )?;
+        store.maybe_auto_compact("open");
         Ok(store)
+    }
+
+    pub fn compaction_config(&self) -> CompactionConfig {
+        self.compaction
+    }
+
+    pub fn set_compaction_config(&mut self, compaction: CompactionConfig) {
+        self.compaction = compaction;
     }
 
     /// Configure the peers that receive local writes for one book.
@@ -766,36 +917,176 @@ impl Store {
     /// append-only history that every configured peer already received is
     /// removed. With no peers, all local ops are delivered and only the newest
     /// `keep_ops` per (book, device) are retained.
+    ///
+    /// A real (non-dry-run) collection finishes with bounded compaction:
+    /// `incremental_vacuum` for at most the configured page bound, then
+    /// `wal_checkpoint(TRUNCATE)`, reporting whether the checkpoint was busy.
+    /// Deleting rows without that finish only grows the freelist and the WAL,
+    /// which is how a store stays large after its history is gone.
     pub fn gc_ops(&mut self, keep_ops: u64, dry_run: bool) -> anyhow::Result<GcReport> {
-        let undelivered: i64 = self.db.query_row(
-            "SELECT COUNT(DISTINCT op_id) FROM outbox",
-            [],
-            |row| row.get(0),
-        )?;
-        let select = "SELECT o.op_id FROM ops o\n             WHERE o.op_id NOT IN (SELECT op_id FROM outbox)\n               AND o.seq <= (\n                 SELECT COALESCE(MAX(o2.seq), 0) - ?1 FROM ops o2\n                 WHERE o2.book_id = o.book_id AND o2.device_id = o.device_id)";
-        let deleted: i64 = self.db.query_row(
-            &format!("SELECT COUNT(*) FROM ({select})"),
-            params![keep_ops as i64],
-            |row| row.get(0),
-        )?;
+        let undelivered: i64 =
+            self.db
+                .query_row("SELECT COUNT(DISTINCT op_id) FROM outbox", [], |row| {
+                    row.get(0)
+                })?;
+        let deleted = self.collectable_ops(keep_ops)?;
         if !dry_run && deleted > 0 {
             self.db.execute(
-                &format!("DELETE FROM ops WHERE op_id IN ({select})"),
+                &format!("DELETE FROM ops WHERE op_id IN ({})", collectable_select()),
                 params![keep_ops as i64],
             )?;
             self.db.execute(
-                "INSERT INTO meta(key, value) VALUES('gc_at_hlc', ?1)\n                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                "INSERT INTO meta(key, value) VALUES('gc_at_hlc', ?1)\
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![now_ms().to_string()],
             )?;
         }
         let kept: i64 = self
             .db
             .query_row("SELECT COUNT(*) FROM ops", [], |row| row.get(0))?;
+        let compaction = if dry_run {
+            None
+        } else {
+            Some(self.compact(self.compaction.max_pages)?)
+        };
         Ok(GcReport {
             deleted: deleted as u64,
             kept: kept as u64,
             undelivered: undelivered as u64,
+            compaction,
         })
+    }
+
+    /// Delivered ops beyond the retention window: what `gc_ops` would delete.
+    fn collectable_ops(&self, keep_ops: u64) -> anyhow::Result<i64> {
+        Ok(self.db.query_row(
+            &format!("SELECT COUNT(*) FROM ({})", collectable_select()),
+            params![keep_ops as i64],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Reclaim up to `max_pages` freelist pages and truncate the WAL.
+    ///
+    /// Bounded on purpose: `incremental_vacuum(max_pages)` returns at most
+    /// that many pages to the filesystem, so a huge backlog is paid down
+    /// across repeated triggers instead of one whole-file stall. On a legacy
+    /// database without incremental auto-vacuum the vacuum step is a no-op
+    /// (converting it needs a full `VACUUM`, which this code never runs on
+    /// its own); the WAL checkpoint still runs and the report says which
+    /// mode the file is in. Busy outcomes are reported, not raised.
+    pub fn compact(&mut self, max_pages: u64) -> anyhow::Result<CompactionReport> {
+        let auto_vacuum = pragma_i64(&self.db, "auto_vacuum")?;
+        let page_count_before = pragma_i64(&self.db, "page_count")?;
+        let freelist_before = pragma_i64(&self.db, "freelist_count")?;
+        let mut incremental_vacuum_busy = false;
+        if auto_vacuum == 2 && max_pages > 0 {
+            let bounded = max_pages.min(i64::MAX as u64);
+            if let Err(error) = self
+                .db
+                .execute_batch(&format!("PRAGMA incremental_vacuum({bounded});"))
+            {
+                incremental_vacuum_busy = true;
+                eprintln!("[records] compaction incremental_vacuum deferred: {error}");
+            }
+        }
+        let (wal_busy, wal_log_pages, wal_checkpointed_pages) =
+            match self
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? != 0,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                }) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    eprintln!("[records] compaction wal_checkpoint deferred: {error}");
+                    (true, -1, -1)
+                }
+            };
+        let page_count_after = pragma_i64(&self.db, "page_count")?;
+        let freelist_after = pragma_i64(&self.db, "freelist_count")?;
+        let report = CompactionReport {
+            auto_vacuum,
+            page_count_before,
+            page_count_after,
+            freelist_before,
+            freelist_after,
+            pages_reclaimed: (freelist_before - freelist_after).max(0),
+            incremental_vacuum_busy,
+            wal_busy,
+            wal_log_pages,
+            wal_checkpointed_pages,
+        };
+        eprintln!(
+            "[records] compaction auto_vacuum={} page_count={}->{} freelist={}->{} reclaimed={} vacuum_busy={} wal_busy={} wal_log={} wal_checkpointed={}",
+            report.auto_vacuum,
+            report.page_count_before,
+            report.page_count_after,
+            report.freelist_before,
+            report.freelist_after,
+            report.pages_reclaimed,
+            report.incremental_vacuum_busy,
+            report.wal_busy,
+            report.wal_log_pages,
+            report.wal_checkpointed_pages
+        );
+        Ok(report)
+    }
+
+    /// Compact if the store has crossed the configured threshold.
+    ///
+    /// Called on open and periodically on append; hosts with their own
+    /// scheduler may call it directly (for example after a sync ack drains
+    /// the outbox, which is what makes history collectable). Returns the
+    /// collection report when it ran. Failures are logged as metrics and
+    /// swallowed: housekeeping must never fail the work that triggered it.
+    pub fn maybe_auto_compact(&mut self, trigger: &str) -> Option<GcReport> {
+        if !self.compaction.enabled {
+            return None;
+        }
+        let needed = match self.auto_compact_needed() {
+            Ok(needed) => needed,
+            Err(error) => {
+                eprintln!("[records] auto-compaction check failed trigger={trigger}: {error}");
+                return None;
+            }
+        };
+        if !needed {
+            return None;
+        }
+        match self.gc_ops(self.compaction.keep_ops, false) {
+            Ok(report) => {
+                eprintln!(
+                    "[records] auto-compaction trigger={} deleted={} kept={} undelivered={} keep_ops={} threshold_ops={}",
+                    trigger,
+                    report.deleted,
+                    report.kept,
+                    report.undelivered,
+                    self.compaction.keep_ops,
+                    self.compaction.threshold_ops
+                );
+                Some(report)
+            }
+            Err(error) => {
+                eprintln!("[records] auto-compaction failed trigger={trigger}: {error}");
+                None
+            }
+        }
+    }
+
+    fn auto_compact_needed(&self) -> anyhow::Result<bool> {
+        let collectable = self.collectable_ops(self.compaction.keep_ops)?;
+        if collectable >= self.compaction.threshold_ops.max(1) as i64 {
+            return Ok(true);
+        }
+        let freelist = pragma_i64(&self.db, "freelist_count")?;
+        let page_count = pragma_i64(&self.db, "page_count")?;
+        Ok(freelist >= AUTO_COMPACT_FREELIST_MIN_PAGES
+            && page_count > 0
+            && freelist.saturating_mul(5) >= page_count)
     }
 
     pub fn sync_peers(&self, book: &str) -> anyhow::Result<Vec<String>> {
@@ -1024,6 +1315,13 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        self.appends_since_compact_check += 1;
+        if self.compaction.enabled
+            && self.appends_since_compact_check >= self.compaction.check_every_appends.max(1)
+        {
+            self.appends_since_compact_check = 0;
+            self.maybe_auto_compact("append");
+        }
         Ok(op)
     }
 
@@ -1670,6 +1968,43 @@ impl Contact {
             raw_vcard: String::new(),
         }
     }
+}
+
+/// Ops `gc_ops` may delete for a `?1` keep window: delivered (not referenced
+/// by the outbox) and older than the newest `?1` ops of their (book, device).
+fn collectable_select() -> &'static str {
+    "SELECT o.op_id FROM ops o
+             WHERE o.op_id NOT IN (SELECT op_id FROM outbox)
+               AND o.seq <= (
+                 SELECT COALESCE(MAX(o2.seq), 0) - ?1 FROM ops o2
+                 WHERE o2.book_id = o.book_id AND o2.device_id = o.device_id)"
+}
+
+fn pragma_i64(db: &Connection, name: &str) -> anyhow::Result<i64> {
+    Ok(db.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))?)
+}
+
+/// Choose incremental auto-vacuum for a brand-new database file.
+///
+/// Tolerates the concurrent-open race the same way `set_wal` does: whoever
+/// creates the schema first already chose the mode, so a loser that finds
+/// pages present (or the mode already incremental) simply stands down. An
+/// existing database with tables and no auto-vacuum is legacy and is left
+/// untouched; converting it would take a full `VACUUM`.
+fn set_incremental_auto_vacuum_for_new_db(db: &Connection) -> anyhow::Result<()> {
+    for _ in 0..100 {
+        if pragma_i64(db, "auto_vacuum")? == 2 {
+            return Ok(());
+        }
+        if pragma_i64(db, "page_count")? > 0 {
+            return Ok(());
+        }
+        if db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;").is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    bail!("could not set incremental auto-vacuum on the new store")
 }
 
 /// Put the store in WAL mode, tolerating whoever else is doing it.
@@ -2909,7 +3244,204 @@ mod tests {
         // Dry run reports without deleting.
         let dry = store.gc_ops(0, true).unwrap();
         assert_eq!(dry.deleted, 2);
+        assert!(dry.compaction.is_none(), "a dry run compacts nothing");
         assert_eq!(store.dump("test/gc", None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn new_store_is_incremental_auto_vacuum_and_gc_reclaims_bounded_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("r"), &dir.path().join("device")).unwrap();
+        assert_eq!(
+            pragma_i64(&store.db, "auto_vacuum").unwrap(),
+            2,
+            "new stores choose INCREMENTAL before the first table"
+        );
+        // Bulky ops so deleting history really frees pages.
+        let filler = "x".repeat(4096);
+        for i in 0..60 {
+            store
+                .put_record(
+                    "test/compact",
+                    &format!("e{i}"),
+                    "test.v1",
+                    1,
+                    serde_json::json!({"i": i, "filler": filler}),
+                )
+                .unwrap();
+        }
+        let report = store.gc_ops(0, false).unwrap();
+        assert_eq!(report.deleted, 60);
+        let compaction = report.compaction.expect("gc finishes with compaction");
+        assert_eq!(compaction.auto_vacuum, 2);
+        assert!(
+            compaction.freelist_before > 10,
+            "deleted history freed pages: {compaction:?}"
+        );
+        assert!(
+            compaction.pages_reclaimed > 0,
+            "bounded vacuum returned pages: {compaction:?}"
+        );
+        assert!(
+            compaction.pages_reclaimed <= DEFAULT_COMPACT_MAX_PAGES as i64,
+            "reclamation stayed inside the bound: {compaction:?}"
+        );
+        assert!(!compaction.wal_busy, "idle store checkpoints cleanly");
+        // Materialized records survive history collection.
+        assert_eq!(store.list("test/compact", None, 100).unwrap().len(), 60);
+    }
+
+    #[test]
+    fn compact_bound_is_respected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("r"), &dir.path().join("device")).unwrap();
+        let filler = "y".repeat(4096);
+        for i in 0..40 {
+            store
+                .put_record(
+                    "test/bound",
+                    &format!("e{i}"),
+                    "test.v1",
+                    1,
+                    serde_json::json!({"filler": filler}),
+                )
+                .unwrap();
+        }
+        // Delete history without the gc compaction finish, then reclaim a
+        // single page at a time.
+        store.db.execute("DELETE FROM ops", []).unwrap();
+        let before = pragma_i64(&store.db, "freelist_count").unwrap();
+        assert!(before > 5, "freelist to reclaim: {before}");
+        let report = store.compact(1).unwrap();
+        assert!(
+            report.pages_reclaimed <= 1,
+            "one bounded step reclaims at most one page: {report:?}"
+        );
+        assert!(report.freelist_after >= before - 1);
+    }
+
+    #[test]
+    fn legacy_store_is_not_converted_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r");
+        fs::create_dir_all(&root).unwrap();
+        {
+            // A pre-compaction database: tables exist, auto_vacuum is NONE.
+            let db = Connection::open(root.join("records.sqlite3")).unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE legacy_note(body TEXT);
+                 INSERT INTO legacy_note VALUES ('kept');",
+            )
+            .unwrap();
+            assert_eq!(pragma_i64(&db, "auto_vacuum").unwrap(), 0);
+        }
+        let mut store = Store::open(&root, &dir.path().join("device")).unwrap();
+        assert_eq!(
+            pragma_i64(&store.db, "auto_vacuum").unwrap(),
+            0,
+            "opening a legacy store never rewrites it"
+        );
+        store
+            .put_record("test/legacy", "e0", "test.v1", 1, serde_json::json!({}))
+            .unwrap();
+        let report = store.gc_ops(0, false).unwrap();
+        let compaction = report.compaction.unwrap();
+        assert_eq!(compaction.auto_vacuum, 0, "report names the legacy mode");
+        assert_eq!(compaction.pages_reclaimed, 0);
+        assert!(
+            !compaction.wal_busy,
+            "WAL still checkpoints on legacy files"
+        );
+    }
+
+    #[test]
+    fn auto_compaction_on_open_protects_keep_window_and_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r");
+        let device = dir.path().join("device");
+        let disabled = CompactionConfig {
+            enabled: false,
+            ..CompactionConfig::default()
+        };
+        {
+            let mut store = Store::open_with_compaction(&root, &device, disabled).unwrap();
+            store
+                .set_sync_peers("test/auto", &["peer-a".to_string()])
+                .unwrap();
+            for i in 0..10 {
+                store
+                    .put_record(
+                        "test/auto",
+                        &format!("e{i}"),
+                        "test.v1",
+                        1,
+                        serde_json::json!({"i": i}),
+                    )
+                    .unwrap();
+            }
+            // Deliver everything except the oldest op.
+            let pending = store
+                .pending_outbox("test/auto", "peer-a", u64::MAX, 100)
+                .unwrap();
+            assert_eq!(pending.len(), 10);
+            store
+                .ack_outbox("test/auto", "peer-a", &pending[1..])
+                .unwrap();
+            assert_eq!(store.dump("test/auto", None).unwrap().len(), 10);
+        }
+        let config = CompactionConfig {
+            enabled: true,
+            keep_ops: 2,
+            threshold_ops: 2,
+            ..CompactionConfig::default()
+        };
+        let store = Store::open_with_compaction(&root, &device, config).unwrap();
+        let remaining = store.dump("test/auto", None).unwrap();
+        // Newest two (keep window) plus the undelivered oldest (outbox).
+        assert_eq!(remaining.len(), 3, "auto-compaction on open pruned history");
+        assert_eq!(store.outbox_len("test/auto", "peer-a").unwrap(), 1);
+        assert_eq!(
+            store
+                .pending_outbox("test/auto", "peer-a", u64::MAX, 10)
+                .unwrap()
+                .len(),
+            1,
+            "the undelivered op is still deliverable"
+        );
+        assert_eq!(store.list("test/auto", None, 20).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn auto_compaction_on_append_keeps_history_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CompactionConfig {
+            enabled: true,
+            keep_ops: 2,
+            threshold_ops: 2,
+            check_every_appends: 4,
+            ..CompactionConfig::default()
+        };
+        let mut store =
+            Store::open_with_compaction(&dir.path().join("r"), &dir.path().join("device"), config)
+                .unwrap();
+        for i in 0..12 {
+            store
+                .put_record(
+                    "test/append-auto",
+                    &format!("e{i}"),
+                    "test.v1",
+                    1,
+                    serde_json::json!({"i": i}),
+                )
+                .unwrap();
+        }
+        let remaining = store.dump("test/append-auto", None).unwrap().len();
+        assert!(
+            remaining <= 4,
+            "append-triggered compaction bounded history, kept {remaining}"
+        );
+        assert_eq!(store.list("test/append-auto", None, 20).unwrap().len(), 12);
     }
 
     const CARD: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:test-1\r\nFN:Sync Probe\r\nN:Probe;Sync;;;\r\nEMAIL;TYPE=WORK:sync-probe@example.invalid\r\nCREATED:20260102T030405Z\r\nREV:20260203T040506Z\r\nEND:VCARD\r\n";
@@ -3522,9 +4054,15 @@ mod tests {
     fn the_store_names_the_books_it_holds() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path(), &dir.path().join("device")).unwrap();
-        store.append("test/agents/a", "evt:1", "record.put", event("hi")).unwrap();
-        store.append("test/agents/b", "evt:1", "record.put", event("hi")).unwrap();
-        store.append("test/contacts", "ada", "record.put", event("hi")).unwrap();
+        store
+            .append("test/agents/a", "evt:1", "record.put", event("hi"))
+            .unwrap();
+        store
+            .append("test/agents/b", "evt:1", "record.put", event("hi"))
+            .unwrap();
+        store
+            .append("test/contacts", "ada", "record.put", event("hi"))
+            .unwrap();
 
         assert_eq!(
             store.books().unwrap(),

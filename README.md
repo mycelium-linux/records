@@ -173,6 +173,31 @@ Both transports use the same store and op format.
 The SQLite database is a local index and projection. The durable sync data is
 the op log in `ops`, scoped by `book_id`.
 
+## Compaction
+
+Delivered op history is collected beyond a retention window: the newest
+10,000 ops per (book, device) are kept, and ops still referenced by a peer
+outbox are never collected. Collection finishes with bounded compaction -
+`incremental_vacuum` for at most 1,000 pages, then
+`wal_checkpoint(TRUNCATE)` with the busy outcome reported - instead of a
+full `VACUUM`, so reclamation never stalls a writer behind a whole-file
+rewrite. New stores are created with `auto_vacuum=INCREMENTAL`; existing
+stores are never converted on open (that would take a full `VACUUM`), and
+the compaction report names the file mode so a legacy store is visible.
+
+Automatic compaction runs on open and periodically on append once at least
+1,000 delivered ops are collectable, or the freelist is large. It logs one
+`[records] compaction ...` metrics line per run and never fails the open or
+append that triggered it. Tune or disable it with
+`FUNGOS_RECORDS_AUTO_COMPACT=0`, `FUNGOS_RECORDS_KEEP_OPS`,
+`FUNGOS_RECORDS_AUTO_COMPACT_THRESHOLD_OPS` and
+`FUNGOS_RECORDS_COMPACT_MAX_PAGES`, or run it by hand:
+
+```sh
+records --root ~/.local/share/fungos/records gc --keep-ops 10000
+records --root ~/.local/share/fungos/records gc --dry-run
+```
+
 ## Library and Spore host
 
 The store is also a library:
