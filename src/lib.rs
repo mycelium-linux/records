@@ -1676,7 +1676,13 @@ impl Store {
              ORDER BY entity_id LIMIT ?5",
         )?;
         let rows = statement.query_map(
-            params![book, prefix, upper, cursor.unwrap_or_default(), limit as i64],
+            params![
+                book,
+                prefix,
+                upper,
+                cursor.unwrap_or_default(),
+                limit as i64
+            ],
             row_to_record,
         )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -4392,8 +4398,7 @@ mod tests {
     #[test]
     fn scan_records_prefix_pages_only_the_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store =
-            Store::open(&dir.path().join("store"), &dir.path().join("device")).unwrap();
+        let mut store = Store::open(&dir.path().join("store"), &dir.path().join("device")).unwrap();
         for id in [
             "theseus:director-events:e1",
             "theseus:director-events:e2",
@@ -4410,7 +4415,10 @@ mod tests {
             .scan_records_prefix("soil", "theseus:director-lanes:", None, 2)
             .unwrap();
         let ids: Vec<_> = page.iter().map(|r| r.entity_id.as_str()).collect();
-        assert_eq!(ids, ["theseus:director-lanes:a", "theseus:director-lanes:b"]);
+        assert_eq!(
+            ids,
+            ["theseus:director-lanes:a", "theseus:director-lanes:b"]
+        );
         let page2 = store
             .scan_records_prefix(
                 "soil",
