@@ -786,7 +786,7 @@ impl Store {
         // batch below, the journal-mode switch ran before `busy_timeout` and a
         // second process opening the store got `database is locked` instead of
         // waiting its turn.
-        db.busy_timeout(Duration::from_millis(5000))?;
+        db.busy_timeout(Duration::from_millis(busy_timeout_ms()))?;
         // Incremental auto-vacuum must be chosen before the first table
         // exists; afterwards SQLite only honours a change across a full
         // VACUUM. New stores therefore get it here, and existing stores are
@@ -795,6 +795,17 @@ impl Store {
         // while gc still checkpoints the WAL and reports the mode.
         set_incremental_auto_vacuum_for_new_db(&db)?;
         set_wal(&db)?;
+        // Bounded WAL: checkpoint every 1000 pages (SQLite default, stated
+        // explicitly) and truncate the WAL file back to 64MiB after a
+        // checkpoint instead of letting it keep its high-water size forever.
+        // synchronous=NORMAL is the WAL-safe setting: durable across process
+        // crash, and it stops every small control-plane upsert paying a full
+        // fsync that serialises the other writers behind it.
+        db.execute_batch(
+            "PRAGMA synchronous=NORMAL;
+             PRAGMA wal_autocheckpoint=1000;
+             PRAGMA journal_size_limit=67108864;",
+        )?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS ops(
@@ -1637,6 +1648,40 @@ impl Store {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// One page of records whose entity_id starts with `prefix`, in
+    /// entity_id order, after `cursor` (a full entity_id, exclusive).
+    ///
+    /// This is the collection scan: entity ids are `collection:id`, so a
+    /// collection is a prefix range on the primary key. Scanning the whole
+    /// book and filtering in memory made a small collection sitting behind
+    /// a large one (director-lanes behind 58k director-events) pay for
+    /// every body in between, on every inspect.
+    pub fn scan_records_prefix(
+        &self,
+        book: &str,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Record>> {
+        if prefix.is_empty() {
+            // Whole book: the empty prefix has no finite upper bound.
+            return self.scan_records(book, cursor, limit);
+        }
+        let upper = prefix_upper_bound(prefix);
+        let mut statement = self.db.prepare(
+            "SELECT book_id,entity_id,schema_id,schema_version,revision,fields,updated_hlc,deleted,origin
+             FROM records
+             WHERE book_id=?1 AND deleted=0
+               AND entity_id >= ?2 AND entity_id < ?3 AND entity_id > ?4
+             ORDER BY entity_id LIMIT ?5",
+        )?;
+        let rows = statement.query_map(
+            params![book, prefix, upper, cursor.unwrap_or_default(), limit as i64],
+            row_to_record,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Substring search over the projected record bodies in one book.
     /// Results are newest-first. This is a local discovery index, not the
     /// authority for a field-level query language.
@@ -2005,6 +2050,36 @@ fn set_incremental_auto_vacuum_for_new_db(db: &Connection) -> anyhow::Result<()>
         thread::sleep(Duration::from_millis(20));
     }
     bail!("could not set incremental auto-vacuum on the new store")
+}
+
+/// How long a statement waits for the write lock before SQLITE_BUSY.
+/// 5s was too short for a store shared by a dozen director loops plus sync:
+/// a writer holding the lock through a large scan/apply made short-lived
+/// CLI opens fail with "database is locked" instead of waiting their turn.
+/// Bounded (env override, clamped) so a wedged writer still surfaces.
+fn busy_timeout_ms() -> u64 {
+    std::env::var("FUNGOS_RECORDS_BUSY_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(|value| value.min(120_000))
+        .unwrap_or(30_000)
+}
+
+/// Exclusive upper bound for a prefix range scan: increment the last byte.
+/// `theseus:director-lanes:` -> `theseus:director-lanes;`, so
+/// `entity_id >= prefix AND entity_id < bound` is exactly the prefix set
+/// and SQLite serves it from the (book_id, entity_id) primary key.
+fn prefix_upper_bound(prefix: &str) -> String {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.last_mut() {
+        if *last < u8::MAX {
+            *last += 1;
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
+        bytes.pop();
+    }
+    prefix.to_string()
 }
 
 /// Put the store in WAL mode, tolerating whoever else is doing it.
@@ -4312,5 +4387,40 @@ mod tests {
             body: serde_json::json!({"display_name":"Sync Probe","emails":[]}),
         };
         assert_eq!(op_id(&op).unwrap(), op_id(&op).unwrap());
+    }
+
+    #[test]
+    fn scan_records_prefix_pages_only_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            Store::open(&dir.path().join("store"), &dir.path().join("device")).unwrap();
+        for id in [
+            "theseus:director-events:e1",
+            "theseus:director-events:e2",
+            "theseus:director-lanes:a",
+            "theseus:director-lanes:b",
+            "theseus:director-lanes:c",
+            "theseus:events:x",
+        ] {
+            store
+                .put_record("soil", id, "test.v1", 1, serde_json::json!({"id": id}))
+                .unwrap();
+        }
+        let page = store
+            .scan_records_prefix("soil", "theseus:director-lanes:", None, 2)
+            .unwrap();
+        let ids: Vec<_> = page.iter().map(|r| r.entity_id.as_str()).collect();
+        assert_eq!(ids, ["theseus:director-lanes:a", "theseus:director-lanes:b"]);
+        let page2 = store
+            .scan_records_prefix(
+                "soil",
+                "theseus:director-lanes:",
+                Some("theseus:director-lanes:b"),
+                2,
+            )
+            .unwrap();
+        let ids2: Vec<_> = page2.iter().map(|r| r.entity_id.as_str()).collect();
+        assert_eq!(ids2, ["theseus:director-lanes:c"]);
+        assert_eq!(prefix_upper_bound("a:b:"), "a:b;");
     }
 }
